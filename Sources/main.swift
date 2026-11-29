@@ -189,7 +189,308 @@ final class SwitcherStateMachine {
     }
 }
 
+// MARK: - Window model, filtering, and MRU ordering
+
+struct WindowDescriptor: Equatable {
+    let windowID: CGWindowID
+    let pid: pid_t
+    let appName: String
+    let title: String
+    let isMinimized: Bool
+    let bounds: CGRect
+    let zIndex: Int
+
+    var displayTitle: String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? appName : trimmed
+    }
+
+    var stableKey: String {
+        if windowID != 0 {
+            return "wid:\(windowID)"
+        }
+        return "ax:\(pid):\(title):\(Int(bounds.width))x\(Int(bounds.height))"
+    }
+}
+
+enum WindowFilter {
+    static let allowedSubroles: Set<String> = ["AXStandardWindow", "AXDialog", ""]
+
+    static func shouldInclude(
+        pid: pid_t,
+        ownPID: pid_t,
+        subrole: String?,
+        bounds: CGRect
+    ) -> Bool {
+        guard pid != ownPID else { return false }
+        let normalizedSubrole = subrole ?? ""
+        guard allowedSubroles.contains(normalizedSubrole) else { return false }
+        guard bounds.width >= 60, bounds.height >= 40 else { return false }
+        return true
+    }
+}
+
+/// Keeps windows in most-recently-used order so Cmd+Tab always toggles between the two most recent windows.
+final class WindowMRUTracker {
+    private var recentKeys: [String] = []
+    private let maxHistory = 200
+
+    func recordFocus(key: String) {
+        recentKeys.removeAll { $0 == key }
+        recentKeys.insert(key, at: 0)
+        if recentKeys.count > maxHistory {
+            recentKeys.removeLast(recentKeys.count - maxHistory)
+        }
+    }
+
+    func order(_ windows: [WindowDescriptor]) -> [WindowDescriptor] {
+        var rank: [String: Int] = [:]
+        for (idx, key) in recentKeys.enumerated() {
+            rank[key] = idx
+        }
+
+        return windows.sorted { lhs, rhs in
+            let lr = rank[lhs.stableKey]
+            let rr = rank[rhs.stableKey]
+            switch (lr, rr) {
+            case let (a?, b?):
+                return a < b
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            case (nil, nil):
+                if lhs.isMinimized != rhs.isMinimized {
+                    return !lhs.isMinimized
+                }
+                if lhs.zIndex != rhs.zIndex {
+                    return lhs.zIndex < rhs.zIndex
+                }
+                if lhs.appName != rhs.appName {
+                    return lhs.appName.localizedCaseInsensitiveCompare(rhs.appName) == .orderedAscending
+                }
+                return lhs.displayTitle.localizedCaseInsensitiveCompare(rhs.displayTitle) == .orderedAscending
+            }
+        }
+    }
+}
+
 // MARK: - macOS runtime
+
+@_silgen_name("_AXUIElementGetWindow")
+private func _AXUIElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError
+
+struct LiveWindow {
+    let descriptor: WindowDescriptor
+    let axElement: AXUIElement
+    let app: NSRunningApplication
+    let appIcon: NSImage?
+}
+
+final class WindowCatalog {
+    let mru = WindowMRUTracker()
+    private let ownPID = ProcessInfo.processInfo.processIdentifier
+
+    private struct CGWindowMeta {
+        let zIndex: Int
+        let bounds: CGRect
+        let name: String
+    }
+
+    func recordFrontmostWindow() {
+        guard let frontApp = NSWorkspace.shared.frontmostApplication,
+              frontApp.processIdentifier != ownPID else { return }
+        let cgMap = cgWindowMap()
+        let appElement = AXUIElementCreateApplication(frontApp.processIdentifier)
+        guard let axWindows = copyAXWindows(from: appElement) else { return }
+
+        var best: (key: String, zIndex: Int)?
+        for axWin in axWindows {
+            if boolAttribute(axWin, kAXMinimizedAttribute) { continue }
+            let subrole = stringAttribute(axWin, kAXSubroleAttribute)
+            let wid = windowID(for: axWin)
+            let cgMeta = cgMap[wid]
+            let bounds = cgMeta?.bounds ?? axBounds(for: axWin)
+            guard WindowFilter.shouldInclude(
+                pid: frontApp.processIdentifier,
+                ownPID: ownPID,
+                subrole: subrole,
+                bounds: bounds
+            ) else { continue }
+
+            let title = stringAttribute(axWin, kAXTitleAttribute) ?? cgMeta?.name ?? ""
+            let desc = WindowDescriptor(
+                windowID: wid,
+                pid: frontApp.processIdentifier,
+                appName: frontApp.localizedName ?? "",
+                title: title,
+                isMinimized: false,
+                bounds: bounds,
+                zIndex: cgMeta?.zIndex ?? Int.max
+            )
+            if best == nil || desc.zIndex < best!.zIndex {
+                best = (desc.stableKey, desc.zIndex)
+            }
+        }
+        if let best {
+            mru.recordFocus(key: best.key)
+        }
+    }
+
+    func snapshot() -> [LiveWindow] {
+        let cgMap = cgWindowMap()
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        var collected: [String: LiveWindow] = [:]
+        var descriptors: [WindowDescriptor] = []
+        var frontBest: (key: String, zIndex: Int)?
+
+        for app in NSWorkspace.shared.runningApplications {
+            guard app.activationPolicy == .regular,
+                  !app.isTerminated,
+                  app.processIdentifier != ownPID else { continue }
+
+            let pid = app.processIdentifier
+            let appName = app.localizedName ?? "App"
+            let appElement = AXUIElementCreateApplication(pid)
+            guard let axWindows = copyAXWindows(from: appElement) else { continue }
+
+            for axWin in axWindows {
+                let subrole = stringAttribute(axWin, kAXSubroleAttribute)
+                let isMinimized = boolAttribute(axWin, kAXMinimizedAttribute)
+                let wid = windowID(for: axWin)
+                let cgMeta = cgMap[wid]
+                let axRect = axBounds(for: axWin)
+                let bounds = (axRect.width >= 60 && axRect.height >= 40) ? axRect : (cgMeta?.bounds ?? axRect)
+
+                guard WindowFilter.shouldInclude(
+                    pid: pid,
+                    ownPID: ownPID,
+                    subrole: subrole,
+                    bounds: bounds
+                ) else { continue }
+
+                let title = stringAttribute(axWin, kAXTitleAttribute) ?? cgMeta?.name ?? ""
+                let desc = WindowDescriptor(
+                    windowID: wid,
+                    pid: pid,
+                    appName: appName,
+                    title: title,
+                    isMinimized: isMinimized,
+                    bounds: bounds,
+                    zIndex: cgMeta?.zIndex ?? Int.max
+                )
+                if collected[desc.stableKey] != nil { continue }
+                collected[desc.stableKey] = LiveWindow(
+                    descriptor: desc,
+                    axElement: axWin,
+                    app: app,
+                    appIcon: app.icon
+                )
+                descriptors.append(desc)
+
+                if pid == frontPID && !isMinimized {
+                    if frontBest == nil || desc.zIndex < frontBest!.zIndex {
+                        frontBest = (desc.stableKey, desc.zIndex)
+                    }
+                }
+            }
+        }
+
+        if let frontBest {
+            mru.recordFocus(key: frontBest.key)
+        }
+
+        let ordered = mru.order(descriptors)
+        return ordered.compactMap { collected[$0.stableKey] }
+    }
+
+    func activate(_ window: LiveWindow) {
+        mru.recordFocus(key: window.descriptor.stableKey)
+
+        if window.app.isHidden {
+            window.app.unhide()
+        }
+
+        let axWin = window.axElement
+        if window.descriptor.isMinimized {
+            AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        }
+        AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+        AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+        window.app.activate(options: [.activateIgnoringOtherApps])
+
+        if window.descriptor.isMinimized {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+                AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+                window.app.activate(options: [.activateIgnoringOtherApps])
+            }
+        }
+    }
+
+    private func cgWindowMap() -> [CGWindowID: CGWindowMeta] {
+        guard let rawList = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return [:]
+        }
+        var map: [CGWindowID: CGWindowMeta] = [:]
+        for (idx, info) in rawList.enumerated() {
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                  let widNum = info[kCGWindowNumber as String] as? NSNumber else { continue }
+            let wid = CGWindowID(widNum.uint32Value)
+            var bounds = CGRect.zero
+            if let boundsDict = info[kCGWindowBounds as String] as? NSDictionary {
+                CGRectMakeWithDictionaryRepresentation(boundsDict, &bounds)
+            }
+            let name = (info[kCGWindowName as String] as? String) ?? ""
+            map[wid] = CGWindowMeta(zIndex: idx, bounds: bounds, name: name)
+        }
+        return map
+    }
+
+    private func copyAXWindows(from appElement: AXUIElement) -> [AXUIElement]? {
+        var value: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &value)
+        guard err == .success, let list = value as? [AXUIElement] else { return nil }
+        return list
+    }
+
+    private func windowID(for element: AXUIElement) -> CGWindowID {
+        var wid: CGWindowID = 0
+        let err = _AXUIElementGetWindow(element, &wid)
+        return err == .success ? wid : 0
+    }
+
+    private func stringAttribute(_ element: AXUIElement, _ attr: String) -> String? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr as CFString, &value) == .success else { return nil }
+        return value as? String
+    }
+
+    private func boolAttribute(_ element: AXUIElement, _ attr: String) -> Bool {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr as CFString, &value) == .success else { return false }
+        if let num = value as? NSNumber {
+            return num.boolValue
+        }
+        return false
+    }
+
+    private func axBounds(for element: AXUIElement) -> CGRect {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        if AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
+           let posVal = posRef, CFGetTypeID(posVal) == AXValueGetTypeID() {
+            AXValueGetValue(posVal as! AXValue, .cgPoint, &origin)
+        }
+        if AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
+           let sizeVal = sizeRef, CFGetTypeID(sizeVal) == AXValueGetTypeID() {
+            AXValueGetValue(sizeVal as! AXValue, .cgSize, &size)
+        }
+        return CGRect(origin: origin, size: size)
+    }
+}
 
 final class CommandTabTap {
     let stateMachine: SwitcherStateMachine
@@ -325,6 +626,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var takeoverItem: NSMenuItem!
     private var accessibilityItem: NSMenuItem!
     private var loginItem: NSMenuItem!
+    private let windowCatalog = WindowCatalog()
+    private var activeWindows: [LiveWindow] = []
     private var commandTabTap: CommandTabTap!
     private var retryTimer: Timer?
     private var signalSources: [DispatchSourceSignal] = []
@@ -332,8 +635,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let initialEnabled = Config.isTakeoverEnabled()
         commandTabTap = CommandTabTap(enabled: initialEnabled)
-        commandTabTap.itemCountProvider = { 0 }
-        commandTabTap.onCommand = { _ in }
+        commandTabTap.itemCountProvider = { [weak self] in
+            guard let self else { return 0 }
+            self.activeWindows = self.windowCatalog.snapshot()
+            return self.activeWindows.count
+        }
+        commandTabTap.onCommand = { [weak self] cmd in
+            self?.handleSwitcherCommand(cmd)
+        }
+
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(activeAppDidChange),
+            name: NSWorkspace.didActivateApplicationNotification,
+            object: nil
+        )
 
         installSignalHandlers()
         setupStatusItem()
@@ -342,6 +658,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             requestAccessibilityPermission()
         }
         refreshMenu()
+    }
+
+    @objc private func activeAppDidChange() {
+        windowCatalog.recordFrontmostWindow()
+    }
+
+    private func handleSwitcherCommand(_ cmd: SwitcherCommand) {
+        switch cmd {
+        case .none:
+            break
+        case .open, .move:
+            break
+        case .commit(let index):
+            if index >= 0 && index < activeWindows.count {
+                windowCatalog.activate(activeWindows[index])
+            }
+            activeWindows = []
+        case .cancel:
+            activeWindows = []
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

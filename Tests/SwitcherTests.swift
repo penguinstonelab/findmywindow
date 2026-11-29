@@ -73,5 +73,37 @@ do {
     check("inactive after click commit", !sm.isActive)
 }
 
+// MARK: - WindowFilter & WindowMRUTracker tests
+
+do {
+    let normalRect = CGRect(x: 0, y: 0, width: 800, height: 600)
+    let tinyRect = CGRect(x: 0, y: 0, width: 40, height: 20)
+
+    check("excludes own PID", !WindowFilter.shouldInclude(pid: 100, ownPID: 100, subrole: "AXStandardWindow", bounds: normalRect))
+    check("excludes tiny windows", !WindowFilter.shouldInclude(pid: 200, ownPID: 100, subrole: "AXStandardWindow", bounds: tinyRect))
+    check("excludes popovers/sheets", !WindowFilter.shouldInclude(pid: 200, ownPID: 100, subrole: "AXSystemDialog", bounds: normalRect))
+    check("includes standard windows", WindowFilter.shouldInclude(pid: 200, ownPID: 100, subrole: "AXStandardWindow", bounds: normalRect))
+    check("includes dialogs", WindowFilter.shouldInclude(pid: 200, ownPID: 100, subrole: "AXDialog", bounds: normalRect))
+}
+
+do {
+    let rect = CGRect(x: 0, y: 0, width: 800, height: 600)
+    let w1 = WindowDescriptor(windowID: 1, pid: 10, appName: "Safari", title: "Docs", isMinimized: false, bounds: rect, zIndex: 2)
+    let w2 = WindowDescriptor(windowID: 2, pid: 10, appName: "Safari", title: "Mail", isMinimized: true, bounds: rect, zIndex: 5)
+    let w3 = WindowDescriptor(windowID: 3, pid: 20, appName: "Notes", title: "   ", isMinimized: false, bounds: rect, zIndex: 1)
+
+    check("displayTitle falls back to appName when blank", w3.displayTitle == "Notes")
+    check("displayTitle uses window title when present", w1.displayTitle == "Docs")
+
+    let tracker = WindowMRUTracker()
+    let initialOrder = tracker.order([w1, w2, w3])
+    check("unseen windows sort on-screen zIndex first then minimized", initialOrder.map(\.windowID) == [3, 1, 2])
+
+    tracker.recordFocus(key: w2.stableKey)
+    tracker.recordFocus(key: w1.stableKey)
+    let afterFocus = tracker.order([w1, w2, w3])
+    check("MRU puts most recent first, including minimized window", afterFocus.map(\.windowID) == [1, 2, 3])
+}
+
 print("\n\(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)
