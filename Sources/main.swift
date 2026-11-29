@@ -3,6 +3,7 @@
 
 import AppKit
 import ApplicationServices
+import ScreenCaptureKit
 import ServiceManagement
 
 // MARK: - Configuration
@@ -272,6 +273,90 @@ final class WindowMRUTracker {
                 return lhs.displayTitle.localizedCaseInsensitiveCompare(rhs.displayTitle) == .orderedAscending
             }
         }
+    }
+}
+
+// MARK: - Preview cache and overlay layout
+
+/// Bounded in-memory cache of last-captured window previews so minimized windows keep their last image.
+final class PreviewCache<Image> {
+    private var storage: [CGWindowID: Image] = [:]
+    private var order: [CGWindowID] = []
+    let maxEntries: Int
+
+    init(maxEntries: Int = 64) {
+        self.maxEntries = max(1, maxEntries)
+    }
+
+    var count: Int { storage.count }
+
+    func store(_ image: Image, for windowID: CGWindowID) {
+        guard windowID != 0 else { return }
+        storage[windowID] = image
+        order.removeAll { $0 == windowID }
+        order.append(windowID)
+        while order.count > maxEntries {
+            let evicted = order.removeFirst()
+            storage.removeValue(forKey: evicted)
+        }
+    }
+
+    func image(for windowID: CGWindowID) -> Image? {
+        guard windowID != 0 else { return nil }
+        return storage[windowID]
+    }
+
+    func prune(keeping activeWindowIDs: Set<CGWindowID>) {
+        order.removeAll { wid in
+            if activeWindowIDs.contains(wid) { return false }
+            storage.removeValue(forKey: wid)
+            return true
+        }
+    }
+}
+
+struct SwitcherLayout: Equatable {
+    let columns: Int
+    let rows: Int
+    let cardSize: CGSize
+    let spacing: CGFloat
+    let padding: CGFloat
+    let panelSize: CGSize
+
+    static func compute(
+        itemCount: Int,
+        screenSize: CGSize,
+        cardSize: CGSize = CGSize(width: 224, height: 168),
+        spacing: CGFloat = 12,
+        padding: CGFloat = 20
+    ) -> SwitcherLayout {
+        let count = max(1, itemCount)
+        let maxPanelWidth = max(cardSize.width + padding * 2, screenSize.width * 0.86)
+        let maxCols = max(1, Int(floor((maxPanelWidth - padding * 2 + spacing) / (cardSize.width + spacing))))
+        let columns = min(count, maxCols)
+        let rows = Int(ceil(Double(count) / Double(columns)))
+        let width = padding * 2 + CGFloat(columns) * cardSize.width + CGFloat(max(0, columns - 1)) * spacing
+        let height = padding * 2 + CGFloat(rows) * cardSize.height + CGFloat(max(0, rows - 1)) * spacing
+        return SwitcherLayout(
+            columns: columns,
+            rows: rows,
+            cardSize: cardSize,
+            spacing: spacing,
+            padding: padding,
+            panelSize: CGSize(width: width, height: height)
+        )
+    }
+
+    func cardFrame(at index: Int, totalCount: Int) -> CGRect {
+        let row = index / columns
+        let col = index % columns
+        let itemsInRow = (row == rows - 1) ? (totalCount - row * columns) : columns
+        let rowWidth = CGFloat(itemsInRow) * cardSize.width + CGFloat(max(0, itemsInRow - 1)) * spacing
+        let startX = (panelSize.width - rowWidth) / 2
+        let x = startX + CGFloat(col) * (cardSize.width + spacing)
+        // AppKit y=0 is bottom; row 0 is at the top of the panel.
+        let y = panelSize.height - padding - CGFloat(row + 1) * cardSize.height - CGFloat(row) * spacing
+        return CGRect(x: x, y: y, width: cardSize.width, height: cardSize.height)
     }
 }
 
@@ -568,6 +653,13 @@ final class CommandTabTap {
         }
     }
 
+    func commitFromClick(index: Int) {
+        let cmd = stateMachine.commitIndex(index)
+        if cmd != .none {
+            onCommand(cmd)
+        }
+    }
+
     private func handleEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             let cancelCmd = stateMachine.cancel()
@@ -621,15 +713,328 @@ final class CommandTabTap {
     }
 }
 
+// MARK: - Live previews (ScreenCaptureKit) & Switcher overlay
+
+final class WindowPreviewProvider {
+    let cache = PreviewCache<NSImage>(maxEntries: 64)
+    private var captureGeneration: UInt64 = 0
+
+    func cachedImage(for windowID: CGWindowID) -> NSImage? {
+        cache.image(for: windowID)
+    }
+
+    func prune(keeping windows: [LiveWindow]) {
+        let ids = Set(windows.map(\.descriptor.windowID).filter { $0 != 0 })
+        cache.prune(keeping: ids)
+    }
+
+    /// Refreshes live thumbnails for non-minimized windows asynchronously via ScreenCaptureKit.
+    /// Minimized windows keep their last cached preview (or fall back to the app icon in the UI).
+    func refreshPreviews(for windows: [LiveWindow], onUpdate: @escaping (CGWindowID, NSImage) -> Void) {
+        guard CGPreflightScreenCaptureAccess() else { return }
+        captureGeneration &+= 1
+        let gen = captureGeneration
+        let targets = windows.filter { !$0.descriptor.isMinimized && $0.descriptor.windowID != 0 }
+        guard !targets.isEmpty else { return }
+
+        if #available(macOS 14.0, *) {
+            let targetIDs = targets.map(\.descriptor.windowID)
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false) else {
+                    return
+                }
+                var scByID: [CGWindowID: SCWindow] = [:]
+                for scWin in content.windows {
+                    scByID[scWin.windowID] = scWin
+                }
+
+                for wid in targetIDs {
+                    guard let scWin = scByID[wid] else { continue }
+                    let filter = SCContentFilter(desktopIndependentWindow: scWin)
+                    let config = SCStreamConfiguration()
+                    let srcW = max(1.0, scWin.frame.width)
+                    let srcH = max(1.0, scWin.frame.height)
+                    let scale = min(440.0 / srcW, 280.0 / srcH, 1.0)
+                    config.width = max(1, Int((srcW * scale).rounded()))
+                    config.height = max(1, Int((srcH * scale).rounded()))
+                    config.scalesToFit = true
+                    config.showsCursor = false
+
+                    guard let cgImage = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) else {
+                        continue
+                    }
+                    let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+                    let weakOwner = self
+                    await MainActor.run {
+                        guard let owner = weakOwner else { return }
+                        owner.cache.store(nsImage, for: wid)
+                        if owner.captureGeneration == gen {
+                            onUpdate(wid, nsImage)
+                        }
+                    }
+                }
+            }
+        } else {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                for win in targets {
+                    let wid = win.descriptor.windowID
+                    guard let cgImage = CGWindowListCreateImage(
+                        .null,
+                        .optionIncludingWindow,
+                        wid,
+                        [.boundsIgnoreFraming, .bestResolution]
+                    ) else { continue }
+                    let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.cache.store(nsImage, for: wid)
+                        if self.captureGeneration == gen {
+                            onUpdate(wid, nsImage)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+final class WindowCardView: NSView {
+    let index: Int
+    let windowID: CGWindowID
+    var onClick: ((Int) -> Void)?
+
+    private let previewContainer = NSView()
+    private let previewImageView = NSImageView()
+    private let fallbackIconView = NSImageView()
+    private let minimizedBadge = NSTextField(labelWithString: "Minimized")
+    private let appIconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+
+    var isSelected: Bool = false {
+        didSet { updateSelectionAppearance() }
+    }
+
+    init(frame: NSRect, index: Int, window: LiveWindow, preview: NSImage?) {
+        self.index = index
+        self.windowID = window.descriptor.windowID
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = 12
+        layer?.masksToBounds = true
+
+        setupSubviews(window: window, preview: preview)
+        updateSelectionAppearance()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func setPreviewImage(_ image: NSImage) {
+        previewImageView.image = image
+        previewImageView.isHidden = false
+        fallbackIconView.isHidden = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onClick?(index)
+    }
+
+    private func setupSubviews(window: LiveWindow, preview: NSImage?) {
+        let pad: CGFloat = 10
+        let footerH: CGFloat = 24
+        let previewFrame = NSRect(
+            x: pad,
+            y: pad + footerH + 8,
+            width: bounds.width - pad * 2,
+            height: bounds.height - pad * 2 - footerH - 8
+        )
+
+        previewContainer.frame = previewFrame
+        previewContainer.wantsLayer = true
+        previewContainer.layer?.cornerRadius = 8
+        previewContainer.layer?.masksToBounds = true
+        previewContainer.layer?.backgroundColor = NSColor(white: 0.14, alpha: 0.92).cgColor
+        addSubview(previewContainer)
+
+        previewImageView.frame = previewContainer.bounds
+        previewImageView.imageScaling = .scaleProportionallyUpOrDown
+        previewImageView.imageAlignment = .alignCenter
+        previewContainer.addSubview(previewImageView)
+
+        let iconDim: CGFloat = 52
+        fallbackIconView.frame = NSRect(
+            x: (previewContainer.bounds.width - iconDim) / 2,
+            y: (previewContainer.bounds.height - iconDim) / 2,
+            width: iconDim,
+            height: iconDim
+        )
+        fallbackIconView.imageScaling = .scaleProportionallyUpOrDown
+        fallbackIconView.image = window.appIcon ?? NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
+        previewContainer.addSubview(fallbackIconView)
+
+        if let preview {
+            setPreviewImage(preview)
+        } else {
+            previewImageView.isHidden = true
+            fallbackIconView.isHidden = false
+        }
+
+        if window.descriptor.isMinimized {
+            minimizedBadge.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
+            minimizedBadge.textColor = NSColor.white
+            minimizedBadge.alignment = .center
+            minimizedBadge.wantsLayer = true
+            minimizedBadge.layer?.backgroundColor = NSColor(srgbRed: 0.12, green: 0.14, blue: 0.20, alpha: 0.85).cgColor
+            minimizedBadge.layer?.cornerRadius = 6
+            minimizedBadge.layer?.borderColor = NSColor(white: 1.0, alpha: 0.25).cgColor
+            minimizedBadge.layer?.borderWidth = 0.75
+            let badgeW: CGFloat = 66
+            let badgeH: CGFloat = 18
+            minimizedBadge.frame = NSRect(
+                x: previewContainer.bounds.width - badgeW - 6,
+                y: previewContainer.bounds.height - badgeH - 6,
+                width: badgeW,
+                height: badgeH
+            )
+            previewContainer.addSubview(minimizedBadge)
+        }
+
+        appIconView.frame = NSRect(x: pad, y: pad + 3, width: 18, height: 18)
+        appIconView.imageScaling = .scaleProportionallyUpOrDown
+        appIconView.image = window.appIcon
+        addSubview(appIconView)
+
+        titleLabel.frame = NSRect(x: pad + 24, y: pad + 3, width: bounds.width - pad * 2 - 24, height: 18)
+        titleLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        titleLabel.textColor = NSColor.white
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.stringValue = window.descriptor.displayTitle
+        addSubview(titleLabel)
+    }
+
+    private func updateSelectionAppearance() {
+        if isSelected {
+            layer?.backgroundColor = NSColor(srgbRed: 0.20, green: 0.45, blue: 0.78, alpha: 0.36).cgColor
+            layer?.borderColor = NSColor(srgbRed: 0.38, green: 0.78, blue: 1.0, alpha: 0.95).cgColor
+            layer?.borderWidth = 2.5
+        } else {
+            layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.06).cgColor
+            layer?.borderColor = NSColor(white: 1.0, alpha: 0.12).cgColor
+            layer?.borderWidth = 1.0
+        }
+    }
+}
+
+final class SwitcherOverlay {
+    var onSelectCard: (Int) -> Void = { _ in }
+
+    private var panel: NSPanel?
+    private var cards: [WindowCardView] = []
+    private var cardByWindowID: [CGWindowID: WindowCardView] = [:]
+
+    func show(windows: [LiveWindow], selectedIndex: Int, previewLookup: (CGWindowID) -> NSImage?) {
+        guard !windows.isEmpty else { hide(); return }
+
+        let screen = activeScreen()
+        let layout = SwitcherLayout.compute(itemCount: windows.count, screenSize: screen.visibleFrame.size)
+        let origin = CGPoint(
+            x: screen.visibleFrame.midX - layout.panelSize.width / 2,
+            y: screen.visibleFrame.midY - layout.panelSize.height / 2
+        )
+        let panelRect = CGRect(origin: origin, size: layout.panelSize)
+
+        let p = panel ?? makePanel(frame: panelRect)
+        panel = p
+        p.setFrame(panelRect, display: false)
+
+        let effect = NSVisualEffectView(frame: NSRect(origin: .zero, size: layout.panelSize))
+        effect.material = .hudWindow
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        effect.appearance = NSAppearance(named: .darkAqua)
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = 18
+        effect.layer?.masksToBounds = true
+        effect.layer?.borderColor = NSColor(white: 1.0, alpha: 0.16).cgColor
+        effect.layer?.borderWidth = 1.0
+
+        cards = []
+        cardByWindowID = [:]
+        for (idx, win) in windows.enumerated() {
+            let frame = layout.cardFrame(at: idx, totalCount: windows.count)
+            let card = WindowCardView(
+                frame: frame,
+                index: idx,
+                window: win,
+                preview: previewLookup(win.descriptor.windowID)
+            )
+            card.isSelected = (idx == selectedIndex)
+            card.onClick = { [weak self] clickedIndex in
+                self?.onSelectCard(clickedIndex)
+            }
+            effect.addSubview(card)
+            cards.append(card)
+            if win.descriptor.windowID != 0 {
+                cardByWindowID[win.descriptor.windowID] = card
+            }
+        }
+
+        p.contentView = effect
+        p.orderFrontRegardless()
+    }
+
+    func updateSelection(_ index: Int) {
+        for (idx, card) in cards.enumerated() {
+            card.isSelected = (idx == index)
+        }
+    }
+
+    func updatePreview(windowID: CGWindowID, image: NSImage) {
+        cardByWindowID[windowID]?.setPreviewImage(image)
+    }
+
+    func hide() {
+        panel?.orderOut(nil)
+        cards = []
+        cardByWindowID = [:]
+    }
+
+    private func makePanel(frame: CGRect) -> NSPanel {
+        let p = NSPanel(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.level = .screenSaver
+        p.isReleasedWhenClosed = false
+        p.hidesOnDeactivate = false
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        return p
+    }
+
+    private func activeScreen() -> NSScreen {
+        let mouse = NSEvent.mouseLocation
+        return NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main ?? NSScreen.screens[0]
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var takeoverItem: NSMenuItem!
     private var accessibilityItem: NSMenuItem!
+    private var screenRecordingItem: NSMenuItem!
     private var loginItem: NSMenuItem!
     private let windowCatalog = WindowCatalog()
+    private let previewProvider = WindowPreviewProvider()
+    private let overlay = SwitcherOverlay()
     private var activeWindows: [LiveWindow] = []
     private var commandTabTap: CommandTabTap!
     private var retryTimer: Timer?
+    private var warmCacheTimer: Timer?
     private var signalSources: [DispatchSourceSignal] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -637,11 +1042,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         commandTabTap = CommandTabTap(enabled: initialEnabled)
         commandTabTap.itemCountProvider = { [weak self] in
             guard let self else { return 0 }
-            self.activeWindows = self.windowCatalog.snapshot()
-            return self.activeWindows.count
+            let snapshot = self.windowCatalog.snapshot()
+            self.activeWindows = snapshot
+            self.previewProvider.prune(keeping: snapshot)
+            return snapshot.count
         }
         commandTabTap.onCommand = { [weak self] cmd in
             self?.handleSwitcherCommand(cmd)
+        }
+        overlay.onSelectCard = { [weak self] idx in
+            guard let self else { return }
+            if self.commandTabTap.stateMachine.isActive {
+                self.commandTabTap.commitFromClick(index: idx)
+            } else {
+                self.handleSwitcherCommand(.commit(selectedIndex: idx))
+            }
         }
 
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -657,32 +1072,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if initialEnabled && !commandTabTap.start() {
             requestAccessibilityPermission()
         }
+        if !CGPreflightScreenCaptureAccess() {
+            CGRequestScreenCaptureAccess()
+        }
+        startWarmCacheTimer()
         refreshMenu()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        retryTimer?.invalidate()
+        warmCacheTimer?.invalidate()
+        overlay.hide()
+        commandTabTap?.stop()
+    }
+
+    private func startWarmCacheTimer() {
+        warmCacheTimer?.invalidate()
+        warmCacheTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: true) { [weak self] _ in
+            guard let self,
+                  !self.commandTabTap.stateMachine.isActive,
+                  CGPreflightScreenCaptureAccess() else { return }
+            let snapshot = self.windowCatalog.snapshot()
+            self.previewProvider.prune(keeping: snapshot)
+            if let front = snapshot.first(where: { !$0.descriptor.isMinimized }) {
+                self.previewProvider.refreshPreviews(for: [front]) { _, _ in }
+            }
+        }
     }
 
     @objc private func activeAppDidChange() {
         windowCatalog.recordFrontmostWindow()
+        guard !commandTabTap.stateMachine.isActive, CGPreflightScreenCaptureAccess() else { return }
+        let snapshot = windowCatalog.snapshot()
+        if let front = snapshot.first(where: { !$0.descriptor.isMinimized }) {
+            previewProvider.refreshPreviews(for: [front]) { _, _ in }
+        }
     }
 
     private func handleSwitcherCommand(_ cmd: SwitcherCommand) {
         switch cmd {
         case .none:
             break
-        case .open, .move:
-            break
+        case .open(let index):
+            let windows = activeWindows
+            overlay.show(windows: windows, selectedIndex: index) { [weak self] wid in
+                self?.previewProvider.cachedImage(for: wid)
+            }
+            previewProvider.refreshPreviews(for: windows) { [weak self] wid, image in
+                self?.overlay.updatePreview(windowID: wid, image: image)
+            }
+        case .move(let index):
+            overlay.updateSelection(index)
         case .commit(let index):
+            overlay.hide()
             if index >= 0 && index < activeWindows.count {
                 windowCatalog.activate(activeWindows[index])
             }
             activeWindows = []
         case .cancel:
+            overlay.hide()
             activeWindows = []
         }
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        retryTimer?.invalidate()
-        commandTabTap?.stop()
     }
 
     private func installSignalHandlers() {
@@ -690,6 +1140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             source.setEventHandler { [weak self] in
+                self?.overlay.hide()
                 self?.commandTabTap?.stop()
                 NSApp.terminate(nil)
             }
@@ -708,8 +1159,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         takeoverItem = menu.addItem(withTitle: "Take Over Command-Tab", action: #selector(toggleTakeover), keyEquivalent: "")
         takeoverItem.target = self
 
+        let showItem = menu.addItem(withTitle: "Show Window Switcher", action: #selector(showSwitcherFromMenu), keyEquivalent: "")
+        showItem.target = self
+
         accessibilityItem = menu.addItem(withTitle: "Grant Accessibility Access…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
         accessibilityItem.target = self
+
+        screenRecordingItem = menu.addItem(withTitle: "Grant Screen Recording…", action: #selector(openScreenRecordingSettings), keyEquivalent: "")
+        screenRecordingItem.target = self
         menu.addItem(.separator())
 
         loginItem = menu.addItem(withTitle: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
@@ -752,8 +1209,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func refreshMenu() {
         let enabled = Config.isTakeoverEnabled()
         let trusted = AXIsProcessTrusted()
+        let canCapture = CGPreflightScreenCaptureAccess()
         takeoverItem.state = enabled ? .on : .off
         accessibilityItem.isHidden = trusted
+        screenRecordingItem.isHidden = canCapture
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         updateStatusIcon()
     }
@@ -775,8 +1234,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshMenu()
     }
 
+    @objc private func showSwitcherFromMenu() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self else { return }
+            let snapshot = self.windowCatalog.snapshot()
+            guard !snapshot.isEmpty else { return }
+            self.activeWindows = snapshot
+            self.previewProvider.prune(keeping: snapshot)
+            let initialIdx = snapshot.count > 1 ? 1 : 0
+            self.handleSwitcherCommand(.open(selectedIndex: initialIdx))
+        }
+    }
+
     @objc private func openAccessibilitySettings() {
         let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
+        NSWorkspace.shared.open(url)
+    }
+
+    @objc private func openScreenRecordingSettings() {
+        _ = CGRequestScreenCaptureAccess()
+        let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!
         NSWorkspace.shared.open(url)
     }
 
