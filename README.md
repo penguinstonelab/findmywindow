@@ -30,7 +30,7 @@ xattr -dr com.apple.quarantine /Applications/FindMyWindow.app
 On first launch, macOS asks for two permissions — both stay 100% on your Mac (FindMyWindow has no network code at all):
 
 1. **Accessibility** (`System Settings → Privacy & Security → Accessibility`): lets FindMyWindow catch Command-Tab, list windows, and bring a chosen (or minimized) window to the front.
-2. **Screen Recording** (`System Settings → Privacy & Security → Screen Recording`): lets FindMyWindow show live window previews. macOS re-confirms this permission periodically by design.
+2. **Screen Recording** (`System Settings → Privacy & Security → Screen & System Audio Recording`): lets FindMyWindow show live window previews. If FindMyWindow isn't listed yet, click **+** at the bottom of the list and pick **FindMyWindow** from Applications. macOS re-confirms this permission periodically by design.
 
 The whole app is one Swift file: [`Sources/main.swift`](Sources/main.swift).
 

@@ -1073,10 +1073,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             requestAccessibilityPermission()
         }
         if !CGPreflightScreenCaptureAccess() {
-            CGRequestScreenCaptureAccess()
+            requestScreenRecordingRegistration()
         }
         startWarmCacheTimer()
         refreshMenu()
+    }
+
+    private func requestScreenRecordingRegistration() {
+        _ = CGRequestScreenCaptureAccess()
+        if #available(macOS 14.0, *) {
+            // Probing SCShareableContent prompts macOS 15+ to register the app in Screen & System Audio Recording.
+            Task.detached(priority: .utility) {
+                _ = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+            }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -1252,7 +1262,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func openScreenRecordingSettings() {
-        _ = CGRequestScreenCaptureAccess()
+        requestScreenRecordingRegistration()
         let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!
         NSWorkspace.shared.open(url)
     }
