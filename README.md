@@ -13,7 +13,7 @@ and that window comes to the front (un-minimized automatically if needed).
 
 ## Install
 
-1. Download `FindMyWindow-x.y.z.dmg` from [Releases](../../releases).
+1. Download [`FindMyWindow-0.1.0.dmg`](https://github.com/penguinstonelab/findmywindow/releases/tag/v0.1.0) from [Releases](https://github.com/penguinstonelab/findmywindow/releases).
 2. Open it and drag **FindMyWindow** onto **Applications**.
 3. Open **FindMyWindow** from Applications.
 
