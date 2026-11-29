@@ -20,7 +20,7 @@ STATUS: IN_PROGRESS
 - CI (`.github/workflows/release.yml`) runs only on `pull_request` and `v*` tags to conserve private-repo macOS runner minutes.
 
 ## Operator Gates (untouched without his go)
-- Making the repo public
+- Making the repo public (note: rewrite the 2 older `pannexternal` commits `0316855` and `4bc0931` to `Penguinstone <hello@penguinstone.com>` before going public)
 - Pushing any `v*` release tag
 - Adding a card to penguinstone.com
 - Any spend or permission grants on his machines
