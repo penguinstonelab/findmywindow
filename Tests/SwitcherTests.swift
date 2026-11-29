@@ -105,5 +105,36 @@ do {
     check("MRU puts most recent first, including minimized window", afterFocus.map(\.windowID) == [1, 2, 3])
 }
 
+// MARK: - PreviewCache & SwitcherLayout tests
+
+do {
+    let cache = PreviewCache<String>(maxEntries: 2)
+    cache.store("zero", for: 0)
+    check("ignores windowID 0", cache.count == 0)
+
+    cache.store("img1", for: 101)
+    cache.store("img2", for: 102)
+    check("stores and retrieves cached previews", cache.image(for: 101) == "img1" && cache.image(for: 102) == "img2")
+
+    // Evicts oldest when exceeding maxEntries
+    cache.store("img3", for: 103)
+    check("evicts oldest entry when over capacity", cache.image(for: 101) == nil && cache.image(for: 103) == "img3")
+
+    // Prune keeps minimized windows whose IDs are still active, removes closed ones
+    cache.prune(keeping: [102])
+    check("prune keeps active/minimized window and removes closed window", cache.image(for: 102) == "img2" && cache.image(for: 103) == nil)
+}
+
+do {
+    let singleRow = SwitcherLayout.compute(itemCount: 3, screenSize: CGSize(width: 1440, height: 900))
+    check("3 windows fit in 1 row", singleRow.rows == 1 && singleRow.columns == 3)
+
+    let multiRow = SwitcherLayout.compute(itemCount: 8, screenSize: CGSize(width: 1280, height: 800))
+    check("8 windows wrap cleanly into 2 rows on 1280px screen", multiRow.rows == 2 && multiRow.columns < 8)
+    let firstFrame = multiRow.cardFrame(at: 0, totalCount: 8)
+    let secondRowFrame = multiRow.cardFrame(at: multiRow.columns, totalCount: 8)
+    check("row 0 sits above row 1 in AppKit coordinates", firstFrame.minY > secondRowFrame.minY)
+}
+
 print("\n\(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)
